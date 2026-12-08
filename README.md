@@ -1,105 +1,63 @@
-# Gmail Manager and Notifier
+# Gmail AI Assistant
 
-A lightweight Windows background tool that watches your primary Gmail inbox, pops up native desktop notifications, and reads out quick AI summaries or full details when you click a button.
+A lightweight Windows background app that watches your Gmail Primary inbox, pops up native toast alerts using your custom GIF animation when unread mail arrives, sits quietly in your Windows taskbar tray with an M icon, and reads out AI summaries or full details when clicked.
 
-## Features
+## What it does
 
-- **Background Inbox Monitoring**: Checks your primary Gmail inbox every 30 seconds via IMAP without needing a browser open.
-- **Native Windows Notifications**: Shows interactive Windows 10/11 toast alerts with action buttons.
-- **Voice Summaries**: Uses GPT-4o (`g4f`) and Microsoft Edge TTS to read aloud either a quick 2–3 sentence summary or a detailed breakdown of deadlines and tasks.
-- **Smart Reminders**:
-  - **0 min**: Initial desktop alert.
-  - **10 min**: Second visual reminder if still unread.
-  - **20 min**: Final alert plus a spoken voice reminder.
-- **Auto-Start Support**: Includes scripts to add or remove the assistant from Windows Startup.
-- **CSV Mail Sender**: Comes with `Gmail.py` to quickly send emails to contacts saved in a CSV file.
+- Runs silently in the background with a permanent **M** icon in the Windows taskbar notification area (next to Wi-Fi/volume).
+- Click the taskbar tray icon anytime to open the Settings window and edit your Gmail, App Password, voice, intervals, or Windows startup toggle.
+- Polls your Gmail Primary inbox (`category:primary`) over IMAP every 30 seconds.
+- Shows a Windows 10/11 toast notification with **Summarize (Voice)** and **Details (Voice)** buttons.
+- Clicking a button triggers GPT-4o (`g4f`) and reads the response aloud via Edge TTS (with Windows built-in speech as a fallback).
+- Sends follow-up reminders at 10 min and 20 min (+ voice reminder) if an email stays unread, and stops as soon as you read it or click a button.
+- Includes `Gmail.py` for quick CLI emails using a `contacts.csv` list.
 
-## Requirements:-
-Windows 10 or 11
+## Installing from Releases (Recommended)
 
-Python 3.10 – 3.12 (make sure "Add Python to PATH" is checked during install)
+Grab `GmailAssistant-Setup-v1.0.0.exe` from the Releases page and run it. All defaults are preset in the setup window, and you can adjust everything later by clicking the **M** icon in your taskbar tray.
 
-A Gmail account with 2-Step Verification and IMAP enabled
+See [INSTALL.md](INSTALL.md) for the full install walkthrough.
 
-Setup
-1. Get a Gmail App Password
-Go to Google Account Security and make sure 2-Step Verification is ON.
+## Running from source
 
-Search for App passwords, create one named Gmail Assistant, and copy the 16-character password.
+Requires Windows 10/11 and Python 3.10+.
 
-In Gmail web settings, go to See all settings > Forwarding and POP/IMAP, select Enable IMAP, and save changes.
-
-2. Install Dependencies
-```Bash
-git clone [https://github.com/RaviKachhwaha/Gmail-Manager-and-Notifier](https://github.com/RaviKachhwaha/Gmail-Manager-and-Notifier)
-cd Gmail-Manager-and-Notifier
-python -m venv venv
-.\venv\Scripts\Activate.ps1
+```powershell
+git clone https://github.com/YOUR_USERNAME/Gmail-Manager.git
+cd Gmail-Manager
 pip install -r requirements.txt
 ```
 
-3. Add Your Credentials
-Open email_monitor.py, Gmail.py, and test_imap.py, and add your email and App Password:
+Run the app (starts in the taskbar tray):
 
-```Python
-GMAIL_USER = "your_email@gmail.com"
-GMAIL_PASS = "xxxx xxxx xxxx xxxx"
-```
-(Optional) Copy contacts.csv.example to contacts.csv if you want to use the CSV email sender:
-
-```PowerShell
-Copy-Item contacts.csv.example contacts.csv
-```
-
-## Usage
-
-Test notifications and voice:
-
-```Bash
-python test_system.py
-```
-
-Run in the foreground (with console logs):
-
-```Bash
+```powershell
+# With console
 python main_service.py
-```
 
-Run silently in the background:
-
-```Bash
+# Without console window
 pythonw main_service.py
 ```
 
-(Logs are saved to gmail_assistant.log.)
+On first run, click the **M** icon in the taskbar tray (or wait for the setup window to pop up automatically) and enter your Gmail address and 16-character Google App Password.
 
-Manage Windows Startup:
+## Building the `.exe` installer
 
-Enable: python setup_startup.py
+You need `pyinstaller` installed (`pip install pyinstaller`). Then run:
 
-Disable: python disable_startup.py
-
-Send an email via CSV:
-
-```Bash
-python Gmail.py
+```powershell
+python build_release.py --version 1.0.0
 ```
 
-Customization
-Change the voice: Edit VOICE in voice_tts.py (default is en-IN-PrabhatNeural; other options include en-US-ChristopherNeural, en-GB-RyanNeural, or en-US-AriaNeural).
+This creates:
+- `dist/GmailAssistant-Setup-v1.0.0.exe` (stripped, LZMA-compressed Windows installer with preset defaults and zero embedded credentials)
+- `dist/INSTALL.md`
 
-Adjust check intervals: Change CHECK_INTERVAL_SECONDS (default 30) and REMINDER_INTERVAL_SECONDS (default 600) in main_service.py.
-
-Change alert icon: Replace animation_For_Alert2.gif with your own .gif or .png.
+Optional flags:
+- `--clean-dir ..\Gmail-Assistant-Clean` exports an unzipped credential-free copy of the source repo ready to push to GitHub.
+- `--upload --repo owner/name --tag v1.0.0` (with `GITHUB_TOKEN` set) creates the GitHub Release and uploads `GmailAssistant-Setup-v1.0.0.exe`, `INSTALL.md`, and `build_release.py`.
 
 ## Troubleshooting
-Authentication failed: Make sure you are using your 16-character App Password, not your regular Gmail password.
 
-No notifications showing: Check that Windows Focus Assist / Do Not Disturb is turned off.
-
-Port 50555 already in use: Close any existing pythonw.exe process in Task Manager or change HTTP_PORT in main_service.py.
-
-No audio: Verify your Windows default playback device is connected and unmuted.
-
-License
-MIT License. See LICENSE for details.
+- **Login fails**: make sure you used a 16-character Google App Password (with 2-Step Verification on) and enabled IMAP in Gmail settings.
+- **Tray icon hidden**: Windows sometimes tucks new tray icons under the `^` arrow next to Wi-Fi/clock. Drag it onto the taskbar to keep it visible.
+- **No toast notification**: check that Windows Do Not Disturb / Focus Assist is turned off.

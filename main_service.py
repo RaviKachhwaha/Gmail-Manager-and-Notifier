@@ -1,19 +1,26 @@
-"""
-Gmail AI Assistant — Main Background Service
-Runs silently, monitors Gmail for new mail, shows system alerts via Alert.py,
-uses g4f for AI summarization/details, and Edge TTS for voice output.
-"""
-
-import sys
-import os
-import time
-import threading
+import ctypes
 import logging
+import os
+import queue
+import sys
+import threading
+import time
 import urllib.parse
+import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-# Setup logging to a file (since .pyw has no console)
-LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gmail_assistant.log")
+import tkinter as tk
+from PIL import Image, ImageDraw
+import pystray
+
+import ai_processor
+import config_manager
+import email_monitor
+import voice_tts
+from Alert import Alert
+from settings_ui import SettingsWindow
+
+LOG_FILE = str(config_manager.get_log_path())
 logging.basicConfig(
     filename=LOG_FILE,
     level=logging.INFO,
@@ -22,65 +29,87 @@ logging.basicConfig(
 )
 log = logging.getLogger("GmailAssistant")
 
-import email_monitor
-import ai_processor
-import voice_tts
-from Alert import Alert
+CHECK_INTERVAL_SECONDS = 30
+REMINDER_INTERVAL_SECONDS = 600
+HTTP_PORT = 50555
 
-# ── Configuration ──────────────────────────────────────────────
-CHECK_INTERVAL_SECONDS = 30       # How often to poll Gmail
-REMINDER_INTERVAL_SECONDS = 600   # 10 minutes between alerts
-HTTP_PORT = 50555                 # Port for background action server
-# ───────────────────────────────────────────────────────────────
-
-# Global dictionary to store email state
-# { uid: {'mail': dict, 'alert_count': int, 'last_alert_time': float} }
 email_state = {}
+app_state = {
+    "paused": False,
+    "last_error": "",
+    "last_check": "Never",
+}
+
+_ui_queue = queue.Queue()
+_wake_event = threading.Event()
+_stop_event = threading.Event()
+_tray_icon = None
+_mutex_handle = None
+
+
+def _acquire_single_instance():
+    global _mutex_handle
+    kernel32 = ctypes.windll.kernel32
+    _mutex_handle = kernel32.CreateMutexW(None, False, "GmailAssistant_SingleInstance_Mutex")
+    return kernel32.GetLastError() != 183  # ERROR_ALREADY_EXISTS
+
+
+def _notify_running_instance():
+    cfg = config_manager.load_config()
+    port = int(cfg.get("http_port") or HTTP_PORT)
+    try:
+        urllib.request.urlopen(f"http://127.0.0.1:{port}/open-settings", timeout=2).read()
+    except Exception:
+        pass
+
+
+def _load_tray_image():
+    logo_path = config_manager.get_resource_path(os.path.join("assets", "logo.png"))
+    if os.path.exists(logo_path):
+        return Image.open(logo_path).convert("RGBA")
+
+    # Fallback minimal M icon if asset missing
+    img = Image.new("RGBA", (64, 64), (10, 16, 32, 255))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([4, 4, 60, 60], outline=(0, 229, 255, 255), width=4)
+    draw.text((20, 16), "M", fill=(215, 250, 255, 255))
+    return img
 
 
 def process_show(uid):
-    """Summarize the email with AI, then speak the summary aloud."""
     state = email_state.get(uid)
     if not state:
         log.warning(f"Email UID {uid} not found in state for summarization.")
         return
-    state['alert_count'] = 3 # Stop future reminders since user interacted
-    email = state['mail']
+    state["alert_count"] = 3
+    email = state["mail"]
     body = (email["body"] or "")[:3000]
     log.info(f"Summarizing uid={uid}...")
     summary = ai_processor.summarize_email(email["sender"], email["subject"], body)
-    log.info(f"Summary for uid={uid}: {summary[:100]}...")
     voice_tts.speak(str(summary))
 
 
 def process_details(uid):
-    """Get detailed analysis of the email with AI, then speak it aloud."""
     state = email_state.get(uid)
     if not state:
         log.warning(f"Email UID {uid} not found in state for details.")
         return
-    state['alert_count'] = 3 # Stop future reminders since user interacted
-    email = state['mail']
+    state["alert_count"] = 3
+    email = state["mail"]
     body = (email["body"] or "")[:3000]
     log.info(f"Detailing uid={uid}...")
     details = ai_processor.detail_email(email["sender"], email["subject"], body)
-    log.info(f"Details for uid={uid}: {details[:100]}...")
     voice_tts.speak(str(details))
 
 
 def trigger_tts_reminder():
-    """Generates and speaks a general reminder that a new email is waiting."""
     log.info("Triggering AI TTS reminder...")
     reminder_text = ai_processor.generate_reminder()
-    log.info(f"Reminder TTS text: {reminder_text}")
     voice_tts.speak(str(reminder_text))
 
 
 class ActionHandler(BaseHTTPRequestHandler):
-    """Handles clicks from the system notification buttons."""
-    
     def log_message(self, format, *args):
-        # Silence default http server logging to avoid spam
         pass
 
     def do_GET(self):
@@ -88,124 +117,241 @@ class ActionHandler(BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(parsed.query)
         uid = qs.get("uid", [None])[0]
 
-        # Respond with Javascript to close the browser tab instantly
+        if parsed.path == "/open-settings":
+            self.send_response(200)
+            self.send_header("Content-type", "text/plain")
+            self.end_headers()
+            self.wfile.write(b"OK")
+            _ui_queue.put("open_settings")
+            return
+
         self.send_response(200)
         self.send_header("Content-type", "text/html")
         self.end_headers()
-        self.wfile.write(b"<html><head><title>Action</title></head><body><script>window.close();</script></body></html>")
+        self.wfile.write(
+            b"<html><head><title>Action</title></head>"
+            b"<body><script>window.close();</script></body></html>"
+        )
 
         if uid:
             if parsed.path == "/show":
-                log.info(f"Action: User requested SHOW (summarize) for UID {uid}")
+                log.info(f"Action SHOW requested for UID {uid}")
                 threading.Thread(target=process_show, args=(uid,), daemon=True).start()
             elif parsed.path == "/detail":
-                log.info(f"Action: User requested DETAIL for UID {uid}")
+                log.info(f"Action DETAIL requested for UID {uid}")
                 threading.Thread(target=process_details, args=(uid,), daemon=True).start()
 
 
 def run_http_server():
-    """Runs the background action server."""
-    server_address = ('127.0.0.1', HTTP_PORT)
+    cfg = config_manager.load_config()
+    port = int(cfg.get("http_port") or HTTP_PORT)
     try:
-        httpd = HTTPServer(server_address, ActionHandler)
-        log.info(f"Background HTTP server listening on {HTTP_PORT}...")
+        httpd = HTTPServer(("127.0.0.1", port), ActionHandler)
+        log.info(f"Action HTTP server listening on 127.0.0.1:{port}")
         httpd.serve_forever()
     except Exception as e:
-        log.error(f"HTTP Server error: {e}")
-
-
-def check_emails_job():
-    """Background thread: polls Gmail for unread emails and manages reminder alerts."""
-    log.info("Email monitoring thread started.")
-    
-    # Track emails that have been permanently dismissed (so they don't pop up again if still unread)
-    processed_uids = set()
-    
-    while True:
-        try:
-            unread = email_monitor.get_unread_emails()
-            current_uids = {mail["uid"]: mail for mail in unread}
-            
-            # Clean up state for emails that have been read (no longer in unread list)
-            for uid in list(email_state.keys()):
-                if uid not in current_uids:
-                    log.info(f"Email UID {uid} was marked read or removed. Stopping reminders.")
-                    del email_state[uid]
-                    
-            # Process current unread emails
-            for uid, mail in current_uids.items():
-                # If we haven't seen this email before, add to state and send Alert 1
-                if uid not in email_state:
-                    log.info(f"New mail: uid={uid} from={mail['sender']} subj={mail['subject']}")
-                    email_state[uid] = {
-                        'mail': mail,
-                        'alert_count': 1,
-                        'last_alert_time': time.time()
-                    }
-                    trigger_alert(uid, mail, attempt=1)
-                else:
-                    # Check if it's time for a reminder
-                    state = email_state[uid]
-                    time_since_last = time.time() - state['last_alert_time']
-                    
-                    if time_since_last >= REMINDER_INTERVAL_SECONDS:
-                        if state['alert_count'] == 1:
-                            # 10 minutes passed -> Alert 2
-                            log.info(f"10-min reminder for UID {uid}")
-                            state['alert_count'] = 2
-                            state['last_alert_time'] = time.time()
-                            trigger_alert(uid, mail, attempt=2)
-                            
-                        elif state['alert_count'] == 2:
-                            # 20 minutes passed -> Alert 3 + TTS
-                            log.info(f"20-min final reminder for UID {uid}")
-                            state['alert_count'] = 3
-                            state['last_alert_time'] = time.time()
-                            trigger_alert(uid, mail, attempt=3)
-                            
-                            # Run TTS reminder in a thread so we don't block the loop
-                            threading.Thread(target=trigger_tts_reminder, daemon=True).start()
-                            
-        except Exception as e:
-            log.error(f"Email check error: {e}")
-            try:
-                Alert(f"Email check error: {str(e)}", "⚠️ System Error")
-            except Exception as alert_e:
-                log.error(f"Failed to send error alert: {alert_e}")
-            
-        try:
-            time.sleep(CHECK_INTERVAL_SECONDS)
-        except Exception:
-            pass
+        log.error(f"HTTP server error: {e}")
 
 
 def trigger_alert(uid, mail, attempt):
-    """Helper to display the system notification."""
-    title = f"📩  {'Reminder: ' if attempt > 1 else ''}New Mail"
+    cfg = config_manager.load_config()
+    port = int(cfg.get("http_port") or HTTP_PORT)
+    title = f"{'Reminder: ' if attempt > 1 else ''}New Mail"
     message = f"From: {mail['sender']}\nSubject: {mail['subject']}"
-    url_show = f"http://127.0.0.1:{HTTP_PORT}/show?uid={uid}"
-    url_detail = f"http://127.0.0.1:{HTTP_PORT}/detail?uid={uid}"
-    
-    # Display using the custom Alert.py system
+    url_show = f"http://127.0.0.1:{port}/show?uid={uid}"
+    url_detail = f"http://127.0.0.1:{port}/detail?uid={uid}"
     Alert(message, title, url_show=url_show, url_detail=url_detail)
 
 
-if __name__ == "__main__":
-    log.info("=" * 50)
-    log.info("Gmail AI Assistant (Jarvis Mode) starting up.")
-    log.info("=" * 50)
+def _update_tray_tooltip():
+    if _tray_icon is None:
+        return
+    if not email_monitor.is_configured():
+        _tray_icon.title = "Gmail Assistant - Setup required"
+    elif app_state["paused"]:
+        _tray_icon.title = "Gmail Assistant - Paused"
+    elif app_state["last_error"]:
+        _tray_icon.title = "Gmail Assistant - Connection issue"
+    else:
+        _tray_icon.title = "Gmail Assistant - Active"
 
-    # Start the HTTP server for action buttons
-    threading.Thread(target=run_http_server, daemon=True).start()
 
-    # The email check loop runs in the main thread (blocking)
-    while True:
+def check_emails_once():
+    if app_state["paused"] or not email_monitor.is_configured():
+        return
+
+    cfg = config_manager.load_config()
+    remind_sec = max(60, int(cfg.get("reminder_interval_minutes") or 10) * 60)
+
+    unread = email_monitor.get_unread_emails()
+    app_state["last_error"] = ""
+    app_state["last_check"] = time.strftime("%H:%M:%S")
+    current_uids = {mail["uid"]: mail for mail in unread}
+
+    for uid in list(email_state.keys()):
+        if uid not in current_uids:
+            del email_state[uid]
+
+    for uid, mail in current_uids.items():
+        if uid not in email_state:
+            log.info(f"New mail: uid={uid} from={mail['sender']} subj={mail['subject']}")
+            email_state[uid] = {
+                "mail": mail,
+                "alert_count": 1,
+                "last_alert_time": time.time(),
+            }
+            trigger_alert(uid, mail, attempt=1)
+        else:
+            state = email_state[uid]
+            if time.time() - state["last_alert_time"] >= remind_sec:
+                if state["alert_count"] == 1:
+                    state["alert_count"] = 2
+                    state["last_alert_time"] = time.time()
+                    trigger_alert(uid, mail, attempt=2)
+                elif state["alert_count"] == 2:
+                    state["alert_count"] = 3
+                    state["last_alert_time"] = time.time()
+                    trigger_alert(uid, mail, attempt=3)
+                    threading.Thread(target=trigger_tts_reminder, daemon=True).start()
+
+
+def check_emails_loop():
+    log.info("Email monitoring thread started.")
+    last_error_alert_time = 0
+
+    while not _stop_event.is_set():
+        cfg = config_manager.load_config()
+        interval = max(10, int(cfg.get("check_interval_seconds") or CHECK_INTERVAL_SECONDS))
+
         try:
-            check_emails_job()
+            check_emails_once()
         except Exception as e:
-            log.error(f"Fatal error in check_emails_job: {e}")
-            try:
-                Alert(f"Fatal error: {str(e)}", "🛑 Service Restarting")
-            except:
-                pass
-            time.sleep(10)
+            err_msg = str(e)
+            app_state["last_error"] = err_msg
+            log.error(f"Email check error: {err_msg}")
+            if time.time() - last_error_alert_time > 300:
+                last_error_alert_time = time.time()
+                try:
+                    Alert(f"Could not check Gmail: {err_msg}", "Gmail Assistant Error")
+                except Exception:
+                    pass
+
+        _update_tray_tooltip()
+        _wake_event.wait(timeout=interval)
+        _wake_event.clear()
+
+
+def _get_status_text():
+    if not email_monitor.is_configured():
+        return "Setup needed"
+    if app_state["paused"]:
+        return "Paused"
+    if app_state["last_error"]:
+        return "Connection error"
+    return f"Active (last check: {app_state['last_check']})"
+
+
+def _run_tray():
+    global _tray_icon
+
+    def on_open_settings(icon, item):
+        _ui_queue.put("open_settings")
+
+    def on_check_now(icon, item):
+        _wake_event.set()
+
+    def on_toggle_pause(icon, item):
+        app_state["paused"] = not app_state["paused"]
+        _update_tray_tooltip()
+        if not app_state["paused"]:
+            _wake_event.set()
+
+    def on_open_log(icon, item):
+        if os.path.exists(LOG_FILE):
+            os.startfile(LOG_FILE)
+
+    def on_quit(icon, item):
+        _stop_event.set()
+        _wake_event.set()
+        icon.stop()
+        _ui_queue.put("quit")
+
+    menu = pystray.Menu(
+        pystray.MenuItem("Settings", on_open_settings, default=True),
+        pystray.MenuItem("Check Inbox Now", on_check_now),
+        pystray.MenuItem(
+            lambda _item: "Resume Monitoring" if app_state["paused"] else "Pause Monitoring",
+            on_toggle_pause,
+        ),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Open Log File", on_open_log),
+        pystray.MenuItem("Exit", on_quit),
+    )
+
+    _tray_icon = pystray.Icon(
+        "GmailAssistant",
+        _load_tray_image(),
+        "Gmail Assistant",
+        menu=menu,
+    )
+    _update_tray_tooltip()
+    _tray_icon.run()
+
+
+def main():
+    if not _acquire_single_instance():
+        _notify_running_instance()
+        sys.exit(0)
+
+    log.info("Gmail Assistant starting up.")
+    threading.Thread(target=run_http_server, daemon=True).start()
+    threading.Thread(target=check_emails_loop, daemon=True).start()
+    threading.Thread(target=_run_tray, daemon=True).start()
+
+    root = tk.Tk()
+    root.withdraw()
+
+    def test_alert():
+        Alert("This is a sample notification from Gmail Assistant.", "Gmail Assistant Test")
+
+    def test_voice(selected_voice=None, user_title=None):
+        cfg = config_manager.load_config()
+        title = (user_title or str(cfg.get("user_title") or "Sir")).strip()
+        voice = (selected_voice or str(cfg.get("voice") or "en-IN-PrabhatNeural")).strip()
+        voice_tts.speak(f"{title}, Gmail Assistant voice test is working with this voice.", voice=voice)
+
+    settings_win = SettingsWindow(
+        root,
+        callbacks={
+            "get_status": _get_status_text,
+            "on_saved": lambda: (_update_tray_tooltip(), _wake_event.set()),
+            "check_now": lambda: _wake_event.set(),
+            "test_alert": test_alert,
+            "test_voice": test_voice,
+        },
+    )
+
+    # If user didn't enter credentials during install, open Settings once on first launch
+    if not email_monitor.is_configured():
+        _ui_queue.put("open_settings")
+
+    def poll_ui_queue():
+        try:
+            while True:
+                action = _ui_queue.get_nowait()
+                if action == "open_settings":
+                    settings_win.show()
+                elif action == "quit":
+                    root.quit()
+                    return
+        except queue.Empty:
+            pass
+        if not _stop_event.is_set():
+            root.after(150, poll_ui_queue)
+
+    root.after(150, poll_ui_queue)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
