@@ -1,0 +1,21 @@
+{
+  "include": [
+    "app.py",
+    "installer_gui.py",
+    "build_release.py",
+    "core",
+    "ui",
+    "cli"
+  ],
+  "exclude": [
+    "build",
+    "dist",
+    "**/__pycache__"
+  ],
+  "extraPaths": [
+    "."
+  ],
+  "venvPath": "build",
+  "venv": ".venv",
+  "pythonVersion": "3.11"
+}

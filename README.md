@@ -1,63 +1,36 @@
-# Gmail AI Assistant
+# Gmail Assistant
 
-A lightweight Windows background app that watches your Gmail Primary inbox, pops up native toast alerts using your custom GIF animation when unread mail arrives, sits quietly in your Windows taskbar tray with an M icon, and reads out AI summaries or full details when clicked.
+This is a Windows tray app and desktop Gmail Manager. It runs quietly in your taskbar tray (`M` icon), watches your Primary inbox for unread mail, sends 3-stage reminders, and lets you read, reply, preview attachments, and draft emails with AI and voice, to give a new expraince of mail system and without any add's like shown in Gmail website.
 
 ## What it does
 
-- Runs silently in the background with a permanent **M** icon in the Windows taskbar notification area (next to Wi-Fi/volume).
-- Click the taskbar tray icon anytime to open the Settings window and edit your Gmail, App Password, voice, intervals, or Windows startup toggle.
-- Polls your Gmail Primary inbox (`category:primary`) over IMAP every 30 seconds.
-- Shows a Windows 10/11 toast notification with **Summarize (Voice)** and **Details (Voice)** buttons.
-- Clicking a button triggers GPT-4o (`g4f`) and reads the response aloud via Edge TTS (with Windows built-in speech as a fallback).
-- Sends follow-up reminders at 10 min and 20 min (+ voice reminder) if an email stays unread, and stops as soon as you read it or click a button.
-- Includes `Gmail.py` for quick CLI emails using a `contacts.csv` list.
+- **Tray monitoring & 3-stage alerts**: It will check Gmail in the background in (30s default) and fires a toast when mail arrives, a second reminder after 10 min, and a third reminder after more 5 min later that reads a short summary of that email aloud using Edge TTS.
+- **Desktop Gmail Manager**: I also have Browse Primary, Promotions, Social, Updates, Starred, Sent, Drafts, All Mail, Spam, Trash, and your custom Gmail labels. Search mail, mark read/unread, star, archive, apply/move labels, or delete.
+- **HTML viewer, zoom & previews**: This is a best thing in this it will renders formatted HTML mail with inline images, auto-fits wide emails (`Fit`, `+`, `-`), scrolls smoothly with the mouse wheel in every pane, and opens image/text/file attachments directly without forcing downloads first.
+- **Local cache**: I allways saves loaded emails, labels, and inline images under `%APPDATA%\GmailAssistant\cache\` so folders open right away and only fetch new mail on sync.
+- **Compose & AI tools**: It have new mail send system with To, CC, BCC, attachments, contacts (`contacts.csv`), and Drafts. Includes AI email drafting and email summaries.
+- **Themes & Settings**: It includes Classic Navy, Warm Orange, Slate Dark, Midnight Orange, Emerald Light, and Royal Indigo themes with slim scrollbars. Settings auto-save to `%APPDATA%\GmailAssistant\config.json`, where saved Gmail and App Password fields can be viewed (`Show`) or updated anytime.
 
-## Installing from Releases (Recommended)
+## Install on Windows
 
-Grab `GmailAssistant-Setup-v1.0.0.exe` from the Releases page and run it. All defaults are preset in the setup window, and you can adjust everything later by clicking the **M** icon in your taskbar tray.
+First download the `GmailAssistant-Setup-v1.0.0.exe` from Releases and run it. See [INSTALL.md](INSTALL.md) for App Password steps and controls.
 
-See [INSTALL.md](INSTALL.md) for the full install walkthrough.
+## Run from Source
 
-## Running from source
-
-Requires Windows 10/11 and Python 3.10+.
+It requires Windows 10/11 and Python 3.10+:
 
 ```powershell
 git clone https://github.com/YOUR_USERNAME/Gmail-Manager.git
 cd Gmail-Manager
 pip install -r requirements.txt
+pythonw app.py
 ```
 
-Run the app (starts in the taskbar tray):
+Project folder main layout: `app.py` (tray & monitor loop), `core/` (IMAP/SMTP, SQLite cache, HTML formatter, AI, TTS, alerts, config), `ui/` (Gmail Manager, Settings, themes), `cli/` (terminal helpers), and `assets/`.
 
-```powershell
-# With console
-python main_service.py
+## Sharing / Building a Clean Copy of it
 
-# Without console window
-pythonw main_service.py
-```
+If anyone need to share it or make a more best copy of it, first do these things.
 
-On first run, click the **M** icon in the taskbar tray (or wait for the setup window to pop up automatically) and enter your Gmail address and 16-character Google App Password.
-
-## Building the `.exe` installer
-
-You need `pyinstaller` installed (`pip install pyinstaller`). Then run:
-
-```powershell
-python build_release.py --version 1.0.0
-```
-
-This creates:
-- `dist/GmailAssistant-Setup-v1.0.0.exe` (stripped, LZMA-compressed Windows installer with preset defaults and zero embedded credentials)
-- `dist/INSTALL.md`
-
-Optional flags:
-- `--clean-dir ..\Gmail-Assistant-Clean` exports an unzipped credential-free copy of the source repo ready to push to GitHub.
-- `--upload --repo owner/name --tag v1.0.0` (with `GITHUB_TOKEN` set) creates the GitHub Release and uploads `GmailAssistant-Setup-v1.0.0.exe`, `INSTALL.md`, and `build_release.py`.
-
-## Troubleshooting
-
-- **Login fails**: make sure you used a 16-character Google App Password (with 2-Step Verification on) and enabled IMAP in Gmail settings.
-- **Tray icon hidden**: Windows sometimes tucks new tray icons under the `^` arrow next to Wi-Fi/clock. Drag it onto the taskbar to keep it visible.
-- **No toast notification**: check that Windows Do Not Disturb / Focus Assist is turned off.
+- **Remove credentials before sharing**: First make a copy of the project folder and run `python clean_credentials.py` inside the copy (add `--dry-run` to preview first). It resets saved credentials in source files to placeholders and deletes local contacts, logs, `.db` caches, `build/`, `dist/`, and temp audio files.
+- **Build the installer**: Next run the `python build_release.py --version 1.0.0` (needs `pyinstaller`). It outputs a credential-scrubbed `dist/GmailAssistant-Setup-v1.0.0.exe` and `dist/INSTALL.md`. Pass `--clean-dir <path>` to export clean source directly, or `--upload --repo owner/name --tag v1.0.0` with `GITHUB_TOKEN` set to publish to GitHub Releases.
