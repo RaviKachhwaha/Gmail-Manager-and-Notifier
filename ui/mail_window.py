@@ -633,12 +633,13 @@ class GmailManagerWindow:
         self._render_token = 0
         self._last_body_width = 0
         self._resize_after_id: str | None = None
-        self._auto_zoom = True
+        self._auto_zoom = False
         self._zoom_level = 1.0
         self._base_content_w: float | None = None
         self._zoom_after_id: str | None = None
         self._zoom_recheck_id: str | None = None
         self._body_sb: theme.ModernScrollbar | None = None
+        self._body_hsb: theme.ModernScrollbar | None = None
         self.zoom_btn: tk.Button | None = None
         self.sb_canvas: tk.Canvas | None = None
         self.tree: ttk.Treeview | None = None
@@ -697,7 +698,7 @@ class GmailManagerWindow:
         self._render_sidebar()
         self._render_filtered_list()
 
-        if saved_selected and saved_selected.get("uid") in self.email_by_uid:
+        if saved_selected and saved_selected.get("uid") in self.email_by_uid and self.tree is not None:
             uid = saved_selected["uid"]
             if uid in self.tree.get_children():
                 self.tree.selection_set(uid)
@@ -728,6 +729,7 @@ class GmailManagerWindow:
         win.bind("<Control-minus>", lambda _e: self._adjust_zoom(-0.1))
         win.bind("<Control-0>", lambda _e: self._reset_auto_zoom())
         win.bind("<MouseWheel>", self._on_window_mousewheel)
+        win.bind("<Shift-MouseWheel>", lambda e: self._on_window_mousewheel(e, force_horizontal=True))
 
     def _build_ui(self, win):
         top = tk.Frame(win, bg=theme.BG_CARD, highlightbackground=theme.BORDER, highlightthickness=1, padx=8, pady=5)
@@ -738,7 +740,6 @@ class GmailManagerWindow:
             try:
                 self._hdr_logo = tk.PhotoImage(file=logo_png, master=win).subsample(11, 11)
                 logo_lbl = tk.Label(top, image=self._hdr_logo, bg=theme.BG_CARD)
-                logo_lbl._img_ref = self._hdr_logo
                 logo_lbl.pack(side="left", padx=(0, 6))
             except Exception:
                 pass
@@ -1059,6 +1060,7 @@ class GmailManagerWindow:
         self.body_wrap.pack(fill="both", expand=True)
         self.body_html = None
         self.body_view = None
+        self._body_hsb = None
 
         if HtmlFrame is not None:
             self.body_html = HtmlFrame(
@@ -1067,16 +1069,17 @@ class GmailManagerWindow:
                 vertical_scrollbar=False,
                 horizontal_scrollbar=False,
                 on_link_click=lambda url: webbrowser.open(url),
+                request_func=mail_formatter.fetch_html_resource,
                 javascript_enabled=False,
                 stylesheets_enabled=True,
                 images_enabled=True,
                 caches_enabled=True,
-                dark_theme_enabled=theme.IS_DARK,
+                dark_theme_enabled=False,
                 image_inversion_enabled=False,
                 ignore_invalid_images=True,
                 crash_prevention_enabled=True,
-                request_timeout=6,
-                zoom=0.95,
+                request_timeout=8,
+                zoom=1.0,
                 fontscale=0.95,
                 selected_text_highlight_color=theme.BG_ACTIVE,
                 selected_text_color=theme.TEXT_PRIMARY,
@@ -1085,17 +1088,27 @@ class GmailManagerWindow:
                 self.body_html.html.configure(background=theme.BG_CARD)
             except Exception:
                 pass
+            body_hsb = theme.ModernScrollbar(
+                self.body_wrap,
+                command=self.body_html.html.xview,
+                orient="horizontal",
+                trough_color=theme.BG_CARD,
+            )
             body_sb = theme.ModernScrollbar(
                 self.body_wrap,
                 command=self.body_html.html.yview,
                 trough_color=theme.BG_CARD,
             )
             self._body_sb = body_sb
-            self.body_html.html.configure(yscrollcommand=body_sb.set)
+            self._body_hsb = body_hsb
+            self.body_html.html.configure(yscrollcommand=body_sb.set, xscrollcommand=body_hsb.set)
 
             self.body_html.html.bind("<MouseWheel>", self._on_window_mousewheel)
             self.body_html.bind("<MouseWheel>", self._on_window_mousewheel)
+            self.body_html.html.bind("<Shift-MouseWheel>", lambda e: self._on_window_mousewheel(e, force_horizontal=True))
+            self.body_html.bind("<Shift-MouseWheel>", lambda e: self._on_window_mousewheel(e, force_horizontal=True))
             self.body_wrap.bind("<Configure>", self._on_html_container_resize)
+            body_hsb.pack(side="bottom", fill="x")
             body_sb.pack(side="right", fill="y")
             self.body_html.pack(side="left", fill="both", expand=True)
         else:
@@ -1240,13 +1253,16 @@ class GmailManagerWindow:
         self._render_filtered_list()
 
     def _toggle_select_all(self):
-        all_ids = self.tree.get_children()
+        tree = self.tree
+        if tree is None:
+            return
+        all_ids = tree.get_children()
         if not all_ids:
             return
-        if len(self.tree.selection()) == len(all_ids):
-            self.tree.selection_remove(*all_ids)
+        if len(tree.selection()) == len(all_ids):
+            tree.selection_remove(*all_ids)
         else:
-            self.tree.selection_set(all_ids)
+            tree.selection_set(all_ids)
 
     def _load_more(self):
         self.current_limit += self.PAGE_SIZE
@@ -1305,22 +1321,26 @@ class GmailManagerWindow:
             messagebox.showerror("Gmail Error", err_msg, parent=self.win)
 
     def _populate_list(self, folder: str, items: list[dict[str, Any]], status_suffix: str = ""):
-        if not self.win or not self.win.winfo_exists():
+        tree = self.tree
+        if not self.win or not self.win.winfo_exists() or tree is None:
             return
-        prev_sel = self.tree.selection()
+        prev_sel = tree.selection()
         self.emails = items
         self.email_by_uid = {m["uid"]: m for m in items}
         self._render_filtered_list()
         if prev_sel:
-            keep = [u for u in prev_sel if self.tree.exists(u)]
+            keep = [u for u in prev_sel if tree.exists(u)]
             if keep:
-                self.tree.selection_set(keep)
+                tree.selection_set(keep)
         unread_cnt = sum(1 for m in items if not m["is_read"])
         extra = f" • {status_suffix}" if status_suffix else ""
         self.status_var.set(f"{folder}: {len(items)} ({unread_cnt} unread){extra}")
 
     def _render_filtered_list(self):
-        self.tree.delete(*self.tree.get_children())
+        tree = self.tree
+        if tree is None:
+            return
+        tree.delete(*tree.get_children())
         flt = self.current_filter
         for mail in self.emails:
             if flt == "Unread" and mail["is_read"]:
@@ -1334,7 +1354,7 @@ class GmailManagerWindow:
             unread_dot = "" if mail["is_read"] else "●"
             att_mark = f"{len(mail['attachments'])}" if mail["attachments"] else ""
             tag = "read" if mail["is_read"] else "unread"
-            self.tree.insert(
+            tree.insert(
                 "",
                 "end",
                 iid=mail["uid"],
@@ -1343,19 +1363,25 @@ class GmailManagerWindow:
             )
 
     def _on_tree_right_click(self, event):
-        row_id = self.tree.identify_row(event.y)
+        tree = self.tree
+        if tree is None:
+            return
+        row_id = tree.identify_row(event.y)
         if row_id:
-            if row_id not in self.tree.selection():
-                self.tree.selection_set(row_id)
+            if row_id not in tree.selection():
+                tree.selection_set(row_id)
             self.row_menu.tk_popup(event.x_root, event.y_root)
 
     def _open_label_menu(self):
         uids = self._get_selected_uids()
-        if not uids or not self.win:
-            messagebox.showinfo("Labels", "Select one or more emails first.", parent=self.win)
+        win = self.win
+        if win is None:
+            return
+        if not uids:
+            messagebox.showinfo("Labels", "Select one or more emails first.", parent=win)
             return
         if not self.custom_labels:
-            messagebox.showinfo("Labels", "No custom Gmail labels found in your account.", parent=self.win)
+            messagebox.showinfo("Labels", "No custom Gmail labels found in your account.", parent=win)
             return
 
         menu = tk.Menu(self.win, tearoff=0, bg=theme.BG_CARD, fg=theme.TEXT_PRIMARY, activebackground=theme.BG_ACTIVE)
@@ -1379,6 +1405,8 @@ class GmailManagerWindow:
         )
 
     def _get_selected_uids(self) -> list[str]:
+        if self.tree is None:
+            return []
         return list(self.tree.selection())
 
     def _on_select_email(self, _event=None):
@@ -1448,7 +1476,7 @@ class GmailManagerWindow:
 
         self._render_body_view(mail)
 
-        if not mail["is_read"]:
+        if not mail["is_read"] and self.tree is not None:
             mail["is_read"] = True
             self.tree.item(mail["uid"], values=(
                 "★" if mail["is_starred"] else "☆",
@@ -1472,12 +1500,13 @@ class GmailManagerWindow:
             cur = getattr(cur, "master", None)
         return False
 
-    def _on_window_mousewheel(self, event):
+    def _on_window_mousewheel(self, event, force_horizontal: bool = False):
         if not self.win or not self.win.winfo_exists():
             return
         units = theme.scroll_units_from_delta(getattr(event, "delta", 0))
         if not units:
             return
+        is_shift = force_horizontal or bool(getattr(event, "state", 0) & 0x0001)
         try:
             target = self.win.winfo_containing(event.x_root, event.y_root)
         except Exception:
@@ -1485,13 +1514,19 @@ class GmailManagerWindow:
 
         if self.body_html is not None and self._is_descendant(target, self.body_wrap):
             try:
-                self.body_html.html.yview_scroll(units, "units")
+                if is_shift:
+                    self.body_html.html.xview_scroll(units, "units")
+                else:
+                    self.body_html.html.yview_scroll(units, "units")
             except Exception:
                 pass
             return "break"
         if self.body_view is not None and self._is_descendant(target, self.body_wrap):
             try:
-                self.body_view.yview_scroll(units, "units")
+                if is_shift:
+                    self.body_view.xview_scroll(units, "units")
+                else:
+                    self.body_view.yview_scroll(units, "units")
             except Exception:
                 pass
             return "break"
@@ -1510,8 +1545,19 @@ class GmailManagerWindow:
 
     def _update_zoom_label(self):
         if self.zoom_btn is not None and self.zoom_btn.winfo_exists():
-            pct = int(round(self._zoom_level * 100))
+            pct = round(self._zoom_level * 100)
             self.zoom_btn.configure(text=f"Fit {pct}%" if self._auto_zoom else f"{pct}%")
+
+    def _sync_html_scrollbars(self):
+        if self.body_html is None:
+            return
+        try:
+            if self._body_sb is not None:
+                self._body_sb.set(*self.body_html.html.yview())
+            if self._body_hsb is not None:
+                self._body_hsb.set(*self.body_html.html.xview())
+        except Exception:
+            pass
 
     def _apply_html_zoom(self, zoom_val: float):
         if self.body_html is None or not self.body_html.winfo_exists():
@@ -1521,8 +1567,7 @@ class GmailManagerWindow:
         try:
             if abs(float(self.body_html.cget("zoom") or 1.0) - z) >= 0.015:
                 self.body_html.configure(zoom=z)
-            if self._body_sb is not None:
-                self._body_sb.set(*self.body_html.html.yview())
+            self._sync_html_scrollbars()
         except Exception:
             pass
         self._update_zoom_label()
@@ -1609,13 +1654,13 @@ class GmailManagerWindow:
             self.body_html.load_html(html_doc)
             try:
                 self.body_html.html.yview_moveto(0.0)
-                if self._body_sb is not None:
-                    self._body_sb.set(*self.body_html.html.yview())
+                self.body_html.html.xview_moveto(0.0)
+                self._sync_html_scrollbars()
             except Exception:
                 pass
             self._update_zoom_label()
-            self._zoom_after_id = self.body_html.after(90, self._fit_html_zoom)
-            self._zoom_recheck_id = self.body_html.after(700, self._fit_html_zoom)
+            self._zoom_after_id = self.body_html.after(120, self._sync_html_scrollbars)
+            self._zoom_recheck_id = self.body_html.after(800, self._sync_html_scrollbars)
             return
         if self.body_view is not None:
             w = self.body_view.winfo_width()
@@ -1632,7 +1677,7 @@ class GmailManagerWindow:
             )
 
     def _on_body_resize(self, event):
-        if not self.selected_email or event.width <= 160:
+        if self.body_view is None or not self.selected_email or event.width <= 160:
             return
         if self._last_body_width and abs(event.width - self._last_body_width) < 40:
             return

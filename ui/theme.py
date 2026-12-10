@@ -595,7 +595,6 @@ def make_icon_button(
         kwargs["font"] = FONT_BODY
 
     btn = tk.Button(parent, **kwargs)
-    btn._icon_ref = img  # Keep PhotoImage anchored to widget lifetime
 
     def _on_enter(_e):
         try:

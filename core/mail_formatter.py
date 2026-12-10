@@ -1,16 +1,20 @@
 import base64
+import gzip
 import html as html_lib
 from html.parser import HTMLParser
 import io
 from pathlib import Path
 import re
+import ssl
 import threading
 import tkinter as tk
 from typing import Any, Callable
 from urllib.parse import urlparse
-import urllib.request
+from urllib.request import Request, url2pathname, urlopen
 import webbrowser
+import zlib
 
+import certifi
 from PIL import Image, ImageTk
 from core import mail_cache
 from ui import theme
@@ -66,7 +70,7 @@ def _parse_px(val: str | None) -> int | None:
     if not m:
         return None
     try:
-        px = int(round(float(m.group(1))))
+        px = round(float(m.group(1)))
         return px if px >= 0 else None
     except ValueError:
         return None
@@ -189,13 +193,13 @@ def _compute_target_size(
     safe_vw = max(260, viewport_width)
     if w > safe_vw:
         ratio = safe_vw / w
-        w = max(1, int(round(w * ratio)))
-        h = max(1, int(round(h * ratio)))
+        w = max(1, round(w * ratio))
+        h = max(1, round(h * ratio))
 
     if h > max_height:
         ratio = max_height / h
-        w = max(1, int(round(w * ratio)))
-        h = max(1, int(round(h * ratio)))
+        w = max(1, round(w * ratio))
+        h = max(1, round(h * ratio))
 
     return max(1, w), max(1, h)
 
@@ -602,8 +606,8 @@ def _fetch_remote_image_async(
 ) -> None:
     def worker():
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=8) as resp:
+            req = Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urlopen(req, timeout=8) as resp:
                 ctype = (resp.headers.get("Content-Type") or "").lower()
                 if "image" not in ctype and not url.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".webp")):
                     return
@@ -810,7 +814,122 @@ def render_email_body(
 
 _SCRIPT_TAG_RE = re.compile(r"<script\b[^>]*>.*?</script>", re.IGNORECASE | re.DOTALL)
 _IFRAME_TAG_RE = re.compile(r"<iframe\b[^>]*>.*?</iframe>", re.IGNORECASE | re.DOTALL)
+_EXT_CSS_RE = re.compile(r"<link\b[^>]*rel\s*=\s*[\"']?stylesheet[\"']?[^>]*>", re.IGNORECASE)
+_GRADIENT_RE = re.compile(
+    r"background(?:-image)?\s*:\s*linear-gradient\([^)]*?(#[0-9a-fA-F]{3,8}|rgb\([^)]+\))[^)]*\)",
+    re.IGNORECASE,
+)
 _HEAD_CLOSE_RE = re.compile(r"</head>", re.IGNORECASE)
+_SSL_CONTEXT = ssl.create_default_context(cafile=certifi.where())
+_TRANSPARENT_1PX_PNG: bytes | None = None
+
+
+def _get_transparent_1px() -> bytes:
+    global _TRANSPARENT_1PX_PNG
+    if _TRANSPARENT_1PX_PNG is None:
+        buf = io.BytesIO()
+        Image.new("RGBA", (1, 1), (0, 0, 0, 0)).save(buf, format="PNG")
+        _TRANSPARENT_1PX_PNG = buf.getvalue()
+    return _TRANSPARENT_1PX_PNG
+
+
+def _normalize_image_bytes(raw: bytes, ctype: str, url: str) -> tuple[bytes, str]:
+    if "svg" in ctype or url.lower().endswith(".svg"):
+        return raw, "image/svg+xml"
+    try:
+        im = Image.open(io.BytesIO(raw))
+        if im.size[0] <= 1 or im.size[1] <= 1:
+            return _get_transparent_1px(), "image/png"
+        if getattr(im, "is_animated", False):
+            return raw, "image/gif"
+        if im.mode not in ("RGB", "RGBA"):
+            im = im.convert("RGBA")
+        out = io.BytesIO()
+        im.save(out, format="PNG")
+        return out.getvalue(), "image/png"
+    except Exception:
+        return _get_transparent_1px(), "image/png"
+
+
+def fetch_html_resource(
+    url: str,
+    data: str = "",
+    method: str = "GET",
+    decode: str | None = None,
+    insecure: bool = False,
+    cafile: str | None = None,
+    headers: Any = (),
+    timeout: int = 8,
+) -> tuple[str, Any, str, int]:
+    """Fetch HTML/image resources for HtmlFrame with certifi SSL, caching, and PNG normalization."""
+    clean_url = url.replace(" ", "%20")
+
+    if clean_url.startswith("file://"):
+        local_path = Path(url2pathname(urlparse(clean_url).path))
+        if local_path.is_file():
+            norm_bytes, ftype = _normalize_image_bytes(local_path.read_bytes(), "", str(local_path))
+            return clean_url, norm_bytes, ftype, 200
+        return clean_url, _get_transparent_1px(), "image/png", 200
+
+    if clean_url.startswith("data:"):
+        if ";base64," in clean_url:
+            try:
+                hdr, b64_part = clean_url.split(";base64,", 1)
+                raw = base64.b64decode(b64_part)
+                norm_bytes, ftype = _normalize_image_bytes(raw, hdr.lower(), "")
+                return clean_url, norm_bytes, ftype, 200
+            except Exception:
+                return clean_url, _get_transparent_1px(), "image/png", 200
+        return clean_url, _get_transparent_1px(), "image/png", 200
+
+    if "fonts.googleapis.com" in clean_url.lower() or clean_url.lower().endswith(".css"):
+        return clean_url, "", "text/css", 200
+
+    cached = mail_cache.get_cached_remote_image(clean_url)
+    if cached is not None and cached.exists():
+        return clean_url, cached.read_bytes(), "image/png", 200
+
+    try:
+        req = Request(
+            clean_url,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+                ),
+                "Accept-Encoding": "gzip, deflate",
+            },
+        )
+        with urlopen(req, context=_SSL_CONTEXT, timeout=min(timeout or 8, 8)) as resp:
+            raw = resp.read(5 * 1024 * 1024)
+            final_url = resp.geturl()
+            ctype = (resp.headers.get("Content-Type") or "application/octet-stream").split(";")[0].strip().lower()
+            enc = (resp.headers.get("Content-Encoding") or "").lower()
+            if enc == "gzip":
+                raw = gzip.decompress(raw)
+            elif enc == "deflate":
+                try:
+                    raw = zlib.decompress(raw)
+                except zlib.error:
+                    raw = zlib.decompressobj(-zlib.MAX_WBITS).decompress(raw)
+    except Exception:
+        return clean_url, _get_transparent_1px(), "image/png", 200
+
+    is_img = ctype.startswith("image/") or any(
+        final_url.lower().split("?", 1)[0].endswith(ext)
+        for ext in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico")
+    )
+    if is_img:
+        norm_bytes, ftype = _normalize_image_bytes(raw, ctype, final_url)
+        if ftype == "image/png" and len(norm_bytes) > len(_get_transparent_1px()):
+            try:
+                mail_cache.save_cached_remote_image(clean_url, norm_bytes, ext=".png")
+            except Exception:
+                pass
+        return final_url, norm_bytes, ftype, 200
+
+    text_data = raw.decode(decode or "utf-8", errors="ignore")
+    return final_url, text_data, ctype, 200
 
 
 def _format_plain_text_to_html(body_text: str) -> str:
@@ -837,11 +956,14 @@ def _format_plain_text_to_html(body_text: str) -> str:
 def prepare_html_document(mail: dict[str, Any]) -> str:
     """Prepare complete sanitized HTML email with inline cid URIs and responsive base styles."""
     raw_html = (mail.get("html") or "").strip()
-    if not raw_html:
+    is_plain_only = not raw_html
+    if is_plain_only:
         raw_html = _format_plain_text_to_html(mail.get("body") or "(Empty body)")
 
     doc = _SCRIPT_TAG_RE.sub("", raw_html)
     doc = _IFRAME_TAG_RE.sub("", doc)
+    doc = _EXT_CSS_RE.sub("", doc)
+    doc = _GRADIENT_RE.sub(r"background-color:\1", doc)
 
     inline_cids: dict[str, str] = mail.get("inline_cids") or {}
     for cid, local_path in inline_cids.items():
@@ -849,16 +971,21 @@ def prepare_html_document(mail: dict[str, Any]) -> str:
             uri = Path(local_path).as_uri()
             doc = re.sub(rf"cid:{re.escape(cid)}", uri, doc, flags=re.IGNORECASE)
 
+    # Keep HTML newsletters on a clean light paper canvas so transparent logos & images never black out
+    bg_col = theme.BG_CARD if is_plain_only else "#FFFFFF"
+    fg_col = theme.TEXT_PRIMARY if is_plain_only else "#1F2328"
+    link_col = theme.LINK_COLOR if is_plain_only else "#1F4E79"
+    code_bg = theme.CODE_BG if is_plain_only else "#F0F4F8"
+    code_fg = theme.CODE_FG if is_plain_only else "#1E293B"
+
     base_css = (
         "<style id=\"gmail-assistant-base\">"
         f"html, body {{ margin: 0; padding: 10px 14px; font-family: 'Segoe UI', Arial, sans-serif; "
-        f"font-size: 13px; line-height: 1.48; color: {theme.TEXT_PRIMARY}; background-color: {theme.BG_CARD}; "
-        "word-wrap: break-word; overflow-wrap: break-word; }"
-        "img { max-width: 100%; height: auto; border: 0; }"
+        f"font-size: 13px; line-height: 1.48; color: {fg_col}; background-color: {bg_col}; }}"
+        "img { border: 0; }"
         "img[width='1'], img[height='1'], img[width='0'], img[height='0'] { display: none !important; }"
-        "table { max-width: 100%; }"
-        f"a {{ color: {theme.LINK_COLOR}; }}"
-        f"pre, code {{ background: {theme.CODE_BG}; color: {theme.CODE_FG}; padding: 2px 4px; border-radius: 3px; }}"
+        f"a {{ color: {link_col}; }}"
+        f"pre, code {{ background: {code_bg}; color: {code_fg}; padding: 2px 4px; border-radius: 3px; }}"
         "</style>"
     )
 
